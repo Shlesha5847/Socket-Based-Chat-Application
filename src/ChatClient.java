@@ -1,37 +1,90 @@
-import java.io.*;
-import java.net.*;
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.PrintWriter;
+import java.net.Socket;
 
 public class ChatClient {
     private static final String SERVER_ADDRESS = "localhost";
     private static final int PORT = 12345;
 
     public static void main(String[] args) {
-        try (Socket socket = new Socket(SERVER_ADDRESS, PORT);
-             BufferedReader in = new BufferedReader(new InputStreamReader(socket.getInputStream()));
-             PrintWriter out = new PrintWriter(socket.getOutputStream(), true);
-             BufferedReader userInput = new BufferedReader(new InputStreamReader(System.in))) {
+        try (BufferedReader userInput = new BufferedReader(new InputStreamReader(System.in))) {
+            String username = readUsername(userInput);
 
-            System.out.println("Connected to the chat server.");
-            new Thread(() -> {
-                try {
-                    String serverMessage;
-                    while ((serverMessage = in.readLine()) != null) {
-                        System.out.println("Server: " + serverMessage);
-                    }
-                } catch (IOException e) {
-                    e.printStackTrace();
-                }
-            }).start();
+            try (Socket socket = new Socket(SERVER_ADDRESS, PORT);
+                 BufferedReader in = new BufferedReader(new InputStreamReader(socket.getInputStream()));
+                 PrintWriter out = new PrintWriter(socket.getOutputStream(), true)) {
 
-            String userMessage;
-            while ((userMessage = userInput.readLine()) != null) {
-                out.println(userMessage);
-                if ("exit".equalsIgnoreCase(userMessage)) {
-                    break;
-                }
+                out.println(username);
+
+                System.out.println("Connected to " + SERVER_ADDRESS + ":" + PORT + " as " + username + ".");
+                System.out.println("Type /help to view available commands.");
+
+                Thread listener = createServerListener(in);
+                listener.start();
+
+                handleUserInput(userInput, out);
+                socket.shutdownOutput();
+                waitForListener(listener);
             }
         } catch (IOException e) {
-            e.printStackTrace();
+            System.out.println("Unable to connect to the chat server: " + e.getMessage());
         }
+    }
+
+    private static Thread createServerListener(BufferedReader in) {
+        // Keep server output separate so terminal input can continue without blocking.
+        return new Thread(() -> {
+            try {
+                String serverMessage;
+                while ((serverMessage = in.readLine()) != null) {
+                    System.out.println(serverMessage);
+                }
+            } catch (IOException e) {
+                System.out.println("Disconnected from the chat server.");
+            }
+        }, "chat-listener");
+    }
+
+    private static void handleUserInput(BufferedReader userInput, PrintWriter out) throws IOException {
+        String userMessage;
+        while ((userMessage = userInput.readLine()) != null) {
+            out.println(userMessage);
+
+            if (isExitCommand(userMessage)) {
+                break;
+            }
+        }
+    }
+
+    private static void waitForListener(Thread listener) {
+        try {
+            listener.join(1000);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static String readUsername(BufferedReader userInput) throws IOException {
+        while (true) {
+            System.out.print("Enter your username: ");
+            String username = userInput.readLine();
+
+            if (username == null) {
+                return "Guest";
+            }
+
+            username = username.trim();
+            if (!username.isEmpty()) {
+                return username;
+            }
+
+            System.out.println("Username cannot be empty.");
+        }
+    }
+
+    private static boolean isExitCommand(String input) {
+        return "/exit".equalsIgnoreCase(input.trim()) || "exit".equalsIgnoreCase(input.trim());
     }
 }
