@@ -15,6 +15,8 @@ import java.util.Set;
 public class ChatServer {
     private static final int PORT = 12345;
     private static final Set<ClientHandler> clients = Collections.synchronizedSet(new HashSet<>());
+    // Tracks names separately so duplicates can be prevented before a client is added.
+    private static final Set<String> activeUsernames = Collections.synchronizedSet(new HashSet<>());
     private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern("HH:mm:ss");
 
     public static void main(String[] args) {
@@ -40,17 +42,60 @@ public class ChatServer {
 
     static void removeClient(ClientHandler client) {
         clients.remove(client);
+        // Free the username when the client leaves.
+        activeUsernames.remove(client.getUsername());
     }
 
     static void broadcastChatMessage(String message, ClientHandler sender) {
         // synchronizedSet protects single operations; iteration still needs explicit locking.
         synchronized (clients) {
             for (ClientHandler client : clients) {
-                if (client != sender) {
-                    client.sendMessage(message);
+                // Sender receives their own message too.
+                client.sendMessage(message);
+            }
+        }
+    }
+
+    static String reserveUniqueUsername(String requestedUsername) {
+        // Reserve atomically so two clients cannot claim the same name at once.
+        synchronized (activeUsernames) {
+            String uniqueUsername = requestedUsername;
+            int suffix = 1;
+
+            while (activeUsernames.contains(uniqueUsername)) {
+                uniqueUsername = requestedUsername + "_" + suffix;
+                suffix++;
+            }
+
+            activeUsernames.add(uniqueUsername);
+            return uniqueUsername;
+        }
+    }
+
+    static boolean renameUsername(String oldUsername, String newUsername) {
+        // Validate and update the username set while holding the same lock.
+        synchronized (activeUsernames) {
+            if (newUsername.isEmpty() || activeUsernames.contains(newUsername)) {
+                return false;
+            }
+
+            activeUsernames.remove(oldUsername);
+            activeUsernames.add(newUsername);
+            return true;
+        }
+    }
+
+    static ClientHandler findClientByUsername(String username) {
+        // Used by /msg to find the private-message target.
+        synchronized (clients) {
+            for (ClientHandler client : clients) {
+                if (client.getUsername().equals(username)) {
+                    return client;
                 }
             }
         }
+
+        return null;
     }
 
     static void broadcastSystemMessage(String message, ClientHandler excludedClient) {
@@ -139,6 +184,10 @@ class ClientHandler extends Thread {
             System.out.println(ChatServer.formatSystemMessage(
                     "Connection issue with " + username + ": " + e.getMessage()
             ));
+        } catch (RuntimeException e) {
+            System.out.println(ChatServer.formatSystemMessage(
+                    "Unexpected error for " + username + " while handling client: " + e.getMessage()
+            ));
         } finally {
             closeConnection();
         }
@@ -157,10 +206,10 @@ class ClientHandler extends Thread {
 
         String trimmedUsername = providedUsername.trim();
         if (trimmedUsername.isEmpty()) {
-            return "Guest-" + socket.getPort();
+            trimmedUsername = "Guest-" + socket.getPort();
         }
 
-        return trimmedUsername;
+        return ChatServer.reserveUniqueUsername(trimmedUsername);
     }
 
     private boolean handleCommand(String input) {
@@ -169,7 +218,7 @@ class ClientHandler extends Thread {
 
         switch (normalizedInput) {
             case "/help":
-                sendSystemMessage("Commands: /help, /online, /exit");
+                sendSystemMessage("Commands: /help, /online, /msg <username> <message>, /rename <newName>, /exit");
                 return true;
             case "/online":
                 sendOnlineUsers();
@@ -179,6 +228,16 @@ class ClientHandler extends Thread {
                 sendSystemMessage("Disconnecting from chat...");
                 return true;
             default:
+                if (normalizedInput.startsWith("/msg ")) {
+                    sendPrivateMessage(trimmedInput);
+                    return true;
+                }
+
+                if (normalizedInput.startsWith("/rename ")) {
+                    renameUser(trimmedInput);
+                    return true;
+                }
+
                 if (trimmedInput.startsWith("/")) {
                     sendSystemMessage("Unknown command. Type /help to view available commands.");
                     return true;
@@ -195,6 +254,52 @@ class ClientHandler extends Thread {
     private void sendOnlineUsers() {
         List<String> onlineUsers = ChatServer.getOnlineUsernames();
         sendSystemMessage("Online users (" + onlineUsers.size() + "): " + String.join(", ", onlineUsers));
+    }
+
+    private void sendPrivateMessage(String input) {
+        // Format: /msg <username> <message>
+        String[] parts = input.split("\\s+", 3);
+        if (parts.length < 3 || parts[2].trim().isEmpty()) {
+            sendSystemMessage("Usage: /msg <username> <message>");
+            return;
+        }
+
+        String targetUsername = parts[1];
+        String privateMessage = parts[2].trim();
+        ClientHandler targetClient = ChatServer.findClientByUsername(targetUsername);
+
+        if (targetClient == null) {
+            sendSystemMessage("User not found: " + targetUsername);
+            return;
+        }
+
+        targetClient.sendMessage(ChatServer.formatSystemMessage(
+                "[Private from " + username + "] " + privateMessage
+        ));
+    }
+
+    private void renameUser(String input) {
+        // Format: /rename <newName>
+        String[] parts = input.split("\\s+", 2);
+        if (parts.length < 2 || parts[1].trim().isEmpty()) {
+            sendSystemMessage("Usage: /rename <newName>");
+            return;
+        }
+
+        String oldUsername = username;
+        String newUsername = parts[1].trim();
+
+        if (!ChatServer.renameUsername(oldUsername, newUsername)) {
+            sendSystemMessage("Username is already in use or invalid: " + newUsername);
+            return;
+        }
+
+        username = newUsername;
+        sendSystemMessage("You are now known as " + newUsername + ".");
+        ChatServer.broadcastSystemMessage(oldUsername + " is now known as " + newUsername + ".", this);
+        System.out.println(ChatServer.formatSystemMessage(
+                oldUsername + " renamed to " + newUsername + "."
+        ));
     }
 
     private void sendSystemMessage(String message) {

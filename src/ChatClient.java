@@ -7,6 +7,10 @@ import java.net.Socket;
 public class ChatClient {
     private static final String SERVER_ADDRESS = "localhost";
     private static final int PORT = 12345;
+    // Keep colors optional: plain text is used when no interactive console is detected.
+    private static final boolean USE_COLORS = System.console() != null;
+    private static final String SERVER_COLOR = USE_COLORS ? "\u001B[36m" : "";
+    private static final String RESET_COLOR = USE_COLORS ? "\u001B[0m" : "";
 
     public static void main(String[] args) {
         try (BufferedReader userInput = new BufferedReader(new InputStreamReader(System.in))) {
@@ -39,7 +43,11 @@ public class ChatClient {
             try {
                 String serverMessage;
                 while ((serverMessage = in.readLine()) != null) {
-                    System.out.println(serverMessage);
+                    if (isServerMessage(serverMessage)) {
+                        System.out.println(SERVER_COLOR + serverMessage + RESET_COLOR);
+                    } else {
+                        System.out.println(serverMessage);
+                    }
                 }
             } catch (IOException e) {
                 System.out.println("Disconnected from the chat server.");
@@ -86,5 +94,10 @@ public class ChatClient {
 
     private static boolean isExitCommand(String input) {
         return "/exit".equalsIgnoreCase(input.trim()) || "exit".equalsIgnoreCase(input.trim());
+    }
+
+    private static boolean isServerMessage(String message) {
+        // Server-formatted messages contain the [Server] tag.
+        return message.contains("[Server]");
     }
 }
