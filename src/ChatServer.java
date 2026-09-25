@@ -4,144 +4,209 @@ import java.io.InputStreamReader;
 import java.io.PrintWriter;
 import java.net.ServerSocket;
 import java.net.Socket;
-import java.time.LocalTime;
-import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
+/**
+ * High-performance, concurrent multi-client Chat Server.
+ * Features:
+ *  - Fixed Thread Pool (ExecutorService) for thread scalability
+ *  - ConcurrentHashMap for thread-safe lock-free client tracking and atomic registration/renaming
+ *  - Structured logging for operational visibility
+ *  - OOP Message protocol for clean domain modeling
+ *  - Persistent storage (SQLite/JDBC) for chat history replay and user presence tracking
+ */
 public class ChatServer {
+
     private static final int PORT = 12345;
-    private static final Set<ClientHandler> clients = Collections.synchronizedSet(new HashSet<>());
-    // Tracks names separately so duplicates can be prevented before a client is added.
-    private static final Set<String> activeUsernames = Collections.synchronizedSet(new HashSet<>());
-    private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern("HH:mm:ss");
+    private static final int THREAD_POOL_SIZE = 50;
+
+    // Concurrent map storing active connected users (username -> ClientHandler)
+    private static final ConcurrentHashMap<String, ClientHandler> clients = new ConcurrentHashMap<>();
+
+    // Managed thread pool to handle client socket connections
+    private static final ExecutorService clientPool = Executors.newFixedThreadPool(THREAD_POOL_SIZE);
+
+    private static volatile boolean running = true;
+    private static ServerSocket serverSocket;
 
     public static void main(String[] args) {
-        try (ServerSocket serverSocket = new ServerSocket(PORT)) {
-            System.out.println(formatSystemMessage("Chat server started on port " + PORT + "."));
-            System.out.println(formatSystemMessage("Waiting for clients..."));
+        // Initialize database persistence
+        DatabaseManager.initialize();
 
-            while (true) {
-                Socket socket = serverSocket.accept();
-                System.out.println(formatSystemMessage(
-                        "Connection received from " + socket.getRemoteSocketAddress() + "."
-                ));
-                new ClientHandler(socket).start();
+        // Register JVM shutdown hook for graceful cleanup
+        Runtime.getRuntime().addShutdownHook(new Thread(ChatServer::shutdown, "server-shutdown-hook"));
+
+        try {
+            serverSocket = new ServerSocket(PORT);
+            ServerLogger.logSystem("Chat server started on port " + PORT + " with thread pool size " + THREAD_POOL_SIZE + ".");
+            ServerLogger.logSystem("Waiting for incoming client connections...");
+
+            while (running && !serverSocket.isClosed()) {
+                try {
+                    Socket socket = serverSocket.accept();
+                    ServerLogger.logConnect("Pending Handshake", socket.getRemoteSocketAddress());
+
+                    // Hand off client connection to the thread pool
+                    clientPool.execute(new ClientHandler(socket));
+                } catch (IOException e) {
+                    if (running) {
+                        ServerLogger.logError("ACCEPT_LOOP", "Socket accept error: " + e.getMessage());
+                    }
+                }
             }
         } catch (IOException e) {
-            System.out.println(formatSystemMessage("Server stopped: " + e.getMessage()));
+            ServerLogger.logError("SERVER_START", "Failed to start server on port " + PORT + ": " + e.getMessage());
+        } finally {
+            shutdown();
         }
     }
 
-    static void addClient(ClientHandler client) {
-        clients.add(client);
+    /**
+     * Atomically registers a client with a unique username in the ConcurrentHashMap.
+     */
+    public static String registerClient(String requestedUsername, ClientHandler handler) {
+        String baseName = (requestedUsername == null || requestedUsername.trim().isEmpty()) ? "Guest" : requestedUsername.trim();
+        String uniqueUsername = baseName;
+        int suffix = 1;
+
+        while (clients.putIfAbsent(uniqueUsername, handler) != null) {
+            uniqueUsername = baseName + "_" + suffix++;
+        }
+
+        return uniqueUsername;
     }
 
-    static void removeClient(ClientHandler client) {
-        clients.remove(client);
-        // Free the username when the client leaves.
-        activeUsernames.remove(client.getUsername());
+    /**
+     * Atomically renames a client in the ConcurrentHashMap.
+     */
+    public static boolean renameClient(String oldUsername, String newUsername, ClientHandler handler) {
+        if (newUsername == null || newUsername.trim().isEmpty() || newUsername.equalsIgnoreCase(oldUsername)) {
+            return false;
+        }
+
+        String sanitizedNewName = newUsername.trim();
+        // Atomic check-and-put for new username
+        if (clients.putIfAbsent(sanitizedNewName, handler) == null) {
+            clients.remove(oldUsername, handler);
+            return true;
+        }
+        return false;
     }
 
-    static void broadcastChatMessage(String message, ClientHandler sender) {
-        // synchronizedSet protects single operations; iteration still needs explicit locking.
-        synchronized (clients) {
-            for (ClientHandler client : clients) {
-                // Sender receives their own message too.
+    /**
+     * Removes client from the active map.
+     */
+    public static void removeClient(String username, ClientHandler handler) {
+        if (username != null) {
+            clients.remove(username, handler);
+        }
+    }
+
+    /**
+     * Finds a client handler by username in O(1) time.
+     */
+    public static ClientHandler findClient(String username) {
+        if (username == null) return null;
+        return clients.get(username);
+    }
+
+    /**
+     * Broadcasts a message object to all connected clients and persists it.
+     */
+    public static void broadcastMessage(Message message) {
+        if (message == null) return;
+
+        // Persist public messages to DB
+        DatabaseManager.saveMessageAsync(message);
+
+        // Weakly consistent, non-blocking iteration over concurrent collection
+        for (ClientHandler client : clients.values()) {
+            client.sendMessage(message);
+        }
+    }
+
+    /**
+     * Broadcasts a message to all clients except the sender.
+     */
+    public static void broadcastMessageExcept(Message message, ClientHandler excludedClient) {
+        if (message == null) return;
+
+        DatabaseManager.saveMessageAsync(message);
+
+        for (ClientHandler client : clients.values()) {
+            if (client != excludedClient) {
                 client.sendMessage(message);
             }
         }
     }
 
-    static String reserveUniqueUsername(String requestedUsername) {
-        // Reserve atomically so two clients cannot claim the same name at once.
-        synchronized (activeUsernames) {
-            String uniqueUsername = requestedUsername;
-            int suffix = 1;
-
-            while (activeUsernames.contains(uniqueUsername)) {
-                uniqueUsername = requestedUsername + "_" + suffix;
-                suffix++;
-            }
-
-            activeUsernames.add(uniqueUsername);
-            return uniqueUsername;
-        }
-    }
-
-    static boolean renameUsername(String oldUsername, String newUsername) {
-        // Validate and update the username set while holding the same lock.
-        synchronized (activeUsernames) {
-            if (newUsername.isEmpty() || activeUsernames.contains(newUsername)) {
-                return false;
-            }
-
-            activeUsernames.remove(oldUsername);
-            activeUsernames.add(newUsername);
-            return true;
-        }
-    }
-
-    static ClientHandler findClientByUsername(String username) {
-        // Used by /msg to find the private-message target.
-        synchronized (clients) {
-            for (ClientHandler client : clients) {
-                if (client.getUsername().equals(username)) {
-                    return client;
-                }
-            }
-        }
-
-        return null;
-    }
-
-    static void broadcastSystemMessage(String message, ClientHandler excludedClient) {
-        String formattedMessage = formatSystemMessage(message);
-
-        synchronized (clients) {
-            for (ClientHandler client : clients) {
-                if (client != excludedClient) {
-                    client.sendMessage(formattedMessage);
-                }
-            }
-        }
-    }
-
-    static List<String> getOnlineUsernames() {
-        List<String> usernames = new ArrayList<>();
-
-        synchronized (clients) {
-            for (ClientHandler client : clients) {
-                usernames.add(client.getUsername());
-            }
-        }
-
+    /**
+     * Returns a snapshot list of currently online usernames.
+     */
+    public static List<String> getOnlineUsernames() {
+        List<String> usernames = new ArrayList<>(clients.keySet());
         usernames.sort(String.CASE_INSENSITIVE_ORDER);
         return usernames;
     }
 
-    static String formatChatMessage(String username, String message) {
-        return "[" + currentTime() + "] " + username + ": " + message;
-    }
+    /**
+     * Gracefully shuts down server resources.
+     */
+    public static synchronized void shutdown() {
+        if (!running) return;
+        running = false;
 
-    static String formatSystemMessage(String message) {
-        return "[" + currentTime() + "] [Server] " + message;
-    }
+        ServerLogger.logSystem("Initiating server shutdown sequence...");
 
-    private static String currentTime() {
-        return LocalTime.now().format(TIME_FORMAT);
+        // Broadcast server shutdown to all connected clients
+        Message shutdownMsg = Message.system("Server is shutting down. Goodbye!");
+        for (ClientHandler client : clients.values()) {
+            client.sendMessage(shutdownMsg);
+            client.close();
+        }
+        clients.clear();
+
+        // Close server socket
+        if (serverSocket != null && !serverSocket.isClosed()) {
+            try {
+                serverSocket.close();
+            } catch (IOException ignored) {}
+        }
+
+        // Shutdown thread pool
+        clientPool.shutdown();
+        try {
+            if (!clientPool.awaitTermination(3, TimeUnit.SECONDS)) {
+                clientPool.shutdownNow();
+            }
+        } catch (InterruptedException e) {
+            clientPool.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
+
+        // Shutdown database persistence executor
+        DatabaseManager.shutdown();
+
+        ServerLogger.logSystem("Server shutdown complete.");
     }
 }
 
-class ClientHandler extends Thread {
+/**
+ * Worker task executed by the ExecutorService thread pool.
+ * Implements Runnable to decouple task logic from physical OS threads.
+ */
+class ClientHandler implements Runnable {
+
     private final Socket socket;
     private PrintWriter out;
     private BufferedReader in;
-    private String username = "Guest";
-    private boolean joinedChat;
+    private String username;
+    private boolean registered = false;
 
     public ClientHandler(Socket socket) {
         this.socket = socket;
@@ -151,45 +216,50 @@ class ClientHandler extends Thread {
     public void run() {
         try {
             initializeStreams();
-            username = readUsername();
 
-            ChatServer.addClient(this);
-            joinedChat = true;
-
-            sendSystemMessage("Welcome, " + username + ". Type /help to view commands.");
-            ChatServer.broadcastSystemMessage(username + " joined the chat.", this);
-            System.out.println(ChatServer.formatSystemMessage(
-                    username + " joined from " + socket.getRemoteSocketAddress() + "."
-            ));
-
-            String input;
-            while ((input = in.readLine()) != null) {
-                if (handleCommand(input)) {
-                    if (isExitCommand(input)) {
-                        break;
-                    }
-                    continue;
-                }
-
-                String trimmedMessage = input.trim();
-                if (trimmedMessage.isEmpty()) {
-                    continue;
-                }
-
-                String formattedMessage = ChatServer.formatChatMessage(username, trimmedMessage);
-                System.out.println(formattedMessage);
-                ChatServer.broadcastChatMessage(formattedMessage, this);
+            // Read initial desired username
+            String rawUsername = in.readLine();
+            if (rawUsername == null) {
+                return;
             }
+
+            // Atomically register username in ConcurrentHashMap
+            username = ChatServer.registerClient(rawUsername, this);
+            registered = true;
+
+            ServerLogger.logConnect(username, socket.getRemoteSocketAddress());
+            DatabaseManager.recordUserPresenceAsync(username);
+
+            // Welcome banner
+            sendMessage(Message.system("Welcome to the chat server, " + username + "! Type /help for commands."));
+
+            // Replay chat history from database
+            replayChatHistory();
+
+            // Broadcast join notification to all other clients
+            Message joinMessage = Message.userJoin(username);
+            ChatServer.broadcastMessageExcept(joinMessage, this);
+
+            // Command and message handling loop
+            String inputLine;
+            while ((inputLine = in.readLine()) != null) {
+                String trimmed = inputLine.trim();
+                if (trimmed.isEmpty()) continue;
+
+                if (trimmed.startsWith("/")) {
+                    boolean shouldExit = handleCommand(trimmed);
+                    if (shouldExit) break;
+                } else {
+                    handleChatMessage(trimmed);
+                }
+            }
+
         } catch (IOException e) {
-            System.out.println(ChatServer.formatSystemMessage(
-                    "Connection issue with " + username + ": " + e.getMessage()
-            ));
-        } catch (RuntimeException e) {
-            System.out.println(ChatServer.formatSystemMessage(
-                    "Unexpected error for " + username + " while handling client: " + e.getMessage()
-            ));
+            ServerLogger.logDisconnect(username != null ? username : "Unknown", "Connection reset: " + e.getMessage());
+        } catch (Exception e) {
+            ServerLogger.logError("CLIENT_HANDLER", "Error handling client " + username + ": " + e.getMessage());
         } finally {
-            closeConnection();
+            close();
         }
     }
 
@@ -198,134 +268,130 @@ class ClientHandler extends Thread {
         out = new PrintWriter(socket.getOutputStream(), true);
     }
 
-    private String readUsername() throws IOException {
-        String providedUsername = in.readLine();
-        if (providedUsername == null) {
-            throw new IOException("Client disconnected before sending a username.");
+    private void replayChatHistory() {
+        List<Message> history = DatabaseManager.getRecentMessages(30);
+        if (!history.isEmpty()) {
+            sendMessage(Message.system("--- Replaying Recent Chat History (" + history.size() + " messages) ---"));
+            for (Message msg : history) {
+                sendMessage(Message.history(msg.getSender(), msg.getReceiver(), msg.getContent(), msg.getTimestamp()));
+            }
+            sendMessage(Message.system("--- End of History ---"));
         }
-
-        String trimmedUsername = providedUsername.trim();
-        if (trimmedUsername.isEmpty()) {
-            trimmedUsername = "Guest-" + socket.getPort();
-        }
-
-        return ChatServer.reserveUniqueUsername(trimmedUsername);
     }
 
-    private boolean handleCommand(String input) {
-        String trimmedInput = input.trim();
-        String normalizedInput = trimmedInput.toLowerCase();
+    private void handleChatMessage(String content) {
+        Message chatMessage = Message.publicChat(username, content);
+        ServerLogger.logMessage(username, "ALL", content);
+        ChatServer.broadcastMessage(chatMessage);
+    }
 
-        switch (normalizedInput) {
+    private boolean handleCommand(String commandInput) {
+        String[] parts = commandInput.split("\\s+", 3);
+        String command = parts[0].toLowerCase();
+
+        ServerLogger.logCommand(username, commandInput);
+
+        switch (command) {
             case "/help":
-                sendSystemMessage("Commands: /help, /online, /msg <username> <message>, /rename <newName>, /exit");
-                return true;
+                sendMessage(Message.commandResult("Available commands:\n" +
+                        "  /help                 - Show this help message\n" +
+                        "  /online               - List currently connected users\n" +
+                        "  /msg <user> <message> - Send a direct private message\n" +
+                        "  /rename <new_name>    - Change your display name\n" +
+                        "  /exit                 - Disconnect from chat"));
+                return false;
+
             case "/online":
-                sendOnlineUsers();
-                return true;
+                List<String> onlineUsers = ChatServer.getOnlineUsernames();
+                sendMessage(Message.commandResult("Online users (" + onlineUsers.size() + "): " + String.join(", ", onlineUsers)));
+                return false;
+
+            case "/msg":
+                if (parts.length < 3 || parts[2].trim().isEmpty()) {
+                    sendMessage(Message.commandResult("Usage: /msg <username> <message>"));
+                    return false;
+                }
+                String targetUser = parts[1];
+                String privateContent = parts[2].trim();
+                sendPrivateMessage(targetUser, privateContent);
+                return false;
+
+            case "/rename":
+                if (parts.length < 2 || parts[1].trim().isEmpty()) {
+                    sendMessage(Message.commandResult("Usage: /rename <new_name>"));
+                    return false;
+                }
+                renameUser(parts[1].trim());
+                return false;
+
             case "/exit":
             case "exit":
-                sendSystemMessage("Disconnecting from chat...");
+                sendMessage(Message.system("Disconnecting... Goodbye!"));
                 return true;
+
             default:
-                if (normalizedInput.startsWith("/msg ")) {
-                    sendPrivateMessage(trimmedInput);
-                    return true;
-                }
-
-                if (normalizedInput.startsWith("/rename ")) {
-                    renameUser(trimmedInput);
-                    return true;
-                }
-
-                if (trimmedInput.startsWith("/")) {
-                    sendSystemMessage("Unknown command. Type /help to view available commands.");
-                    return true;
-                }
+                sendMessage(Message.commandResult("Unknown command: " + command + ". Type /help for available commands."));
                 return false;
         }
     }
 
-    private boolean isExitCommand(String input) {
-        String trimmedInput = input.trim();
-        return "/exit".equalsIgnoreCase(trimmedInput) || "exit".equalsIgnoreCase(trimmedInput);
-    }
-
-    private void sendOnlineUsers() {
-        List<String> onlineUsers = ChatServer.getOnlineUsernames();
-        sendSystemMessage("Online users (" + onlineUsers.size() + "): " + String.join(", ", onlineUsers));
-    }
-
-    private void sendPrivateMessage(String input) {
-        // Format: /msg <username> <message>
-        String[] parts = input.split("\\s+", 3);
-        if (parts.length < 3 || parts[2].trim().isEmpty()) {
-            sendSystemMessage("Usage: /msg <username> <message>");
+    private void sendPrivateMessage(String targetUsername, String privateContent) {
+        if (targetUsername.equalsIgnoreCase(username)) {
+            sendMessage(Message.commandResult("You cannot send a private message to yourself."));
             return;
         }
 
-        String targetUsername = parts[1];
-        String privateMessage = parts[2].trim();
-        ClientHandler targetClient = ChatServer.findClientByUsername(targetUsername);
-
-        if (targetClient == null) {
-            sendSystemMessage("User not found: " + targetUsername);
+        ClientHandler targetHandler = ChatServer.findClient(targetUsername);
+        if (targetHandler == null) {
+            sendMessage(Message.commandResult("User not found or offline: " + targetUsername));
             return;
         }
 
-        targetClient.sendMessage(ChatServer.formatSystemMessage(
-                "[Private from " + username + "] " + privateMessage
-        ));
+        Message privateMsg = Message.privateChat(username, targetUsername, privateContent);
+        // Persist private message in database
+        DatabaseManager.saveMessageAsync(privateMsg);
+
+        // Send to recipient and echo back to sender
+        targetHandler.sendMessage(privateMsg);
+        sendMessage(privateMsg);
+        ServerLogger.logMessage(username, targetUsername, privateContent);
     }
 
-    private void renameUser(String input) {
-        // Format: /rename <newName>
-        String[] parts = input.split("\\s+", 2);
-        if (parts.length < 2 || parts[1].trim().isEmpty()) {
-            sendSystemMessage("Usage: /rename <newName>");
-            return;
+    private void renameUser(String newName) {
+        String oldName = this.username;
+        if (ChatServer.renameClient(oldName, newName, this)) {
+            this.username = newName;
+            DatabaseManager.recordUserPresenceAsync(newName);
+
+            sendMessage(Message.commandResult("You are now known as: " + newName));
+            Message renameNotice = Message.system(oldName + " changed their name to " + newName);
+            ChatServer.broadcastMessageExcept(renameNotice, this);
+            ServerLogger.logSystem("User '" + oldName + "' renamed to '" + newName + "'");
+        } else {
+            sendMessage(Message.commandResult("Username '" + newName + "' is already in use or invalid."));
         }
+    }
 
-        String oldUsername = username;
-        String newUsername = parts[1].trim();
-
-        if (!ChatServer.renameUsername(oldUsername, newUsername)) {
-            sendSystemMessage("Username is already in use or invalid: " + newUsername);
-            return;
+    public synchronized void sendMessage(Message message) {
+        if (out != null && message != null) {
+            out.println(message.serialize());
         }
-
-        username = newUsername;
-        sendSystemMessage("You are now known as " + newUsername + ".");
-        ChatServer.broadcastSystemMessage(oldUsername + " is now known as " + newUsername + ".", this);
-        System.out.println(ChatServer.formatSystemMessage(
-                oldUsername + " renamed to " + newUsername + "."
-        ));
     }
 
-    private void sendSystemMessage(String message) {
-        sendMessage(ChatServer.formatSystemMessage(message));
-    }
-
-    private void closeConnection() {
-        if (joinedChat) {
-            ChatServer.removeClient(this);
-            ChatServer.broadcastSystemMessage(username + " left the chat.", this);
-            System.out.println(ChatServer.formatSystemMessage(username + " left the chat."));
+    public void close() {
+        if (registered) {
+            registered = false;
+            ChatServer.removeClient(username, this);
+            Message leaveMsg = Message.userLeave(username);
+            ChatServer.broadcastMessage(leaveMsg);
+            ServerLogger.logDisconnect(username, "Left the chat");
         }
 
         try {
-            socket.close();
-        } catch (IOException e) {
-            System.out.println(ChatServer.formatSystemMessage(
-                    "Failed to close connection for " + username + ": " + e.getMessage()
-            ));
-        }
-    }
-
-    public synchronized void sendMessage(String message) {
-        if (out != null) {
-            out.println(message);
-        }
+            if (socket != null && !socket.isClosed()) {
+                socket.close();
+            }
+        } catch (IOException ignored) {}
     }
 
     public String getUsername() {

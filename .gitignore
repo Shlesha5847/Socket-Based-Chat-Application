@@ -32,3 +32,8 @@ bin/
 out/
 *.class
 *.iml
+
+### Project Specific ###
+interview.md
+*.db
+chat.db

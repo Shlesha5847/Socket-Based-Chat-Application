@@ -1,117 +1,122 @@
-# Socket-Based Chat Application
+# Socket-Based Chat Application (Upgraded Architecture)
 
-A terminal-based chat application built with Java sockets. It supports multiple clients, public chat messages, private messages, username management, and basic chat commands.
+A robust, terminal-based multi-client chat application built in Java, upgraded with production-level concurrent architecture, thread pooling, domain-driven OOP messaging, structured diagnostic logging, and persistent SQL database storage.
 
-## Features
+---
 
-- Multi-client chat using `ServerSocket` and `Socket`
-- One thread per connected client
-- Broadcast messages to all connected users
-- Private messaging with `/msg`
-- Online user list with `/online`
-- Duplicate username prevention
-- Username changes with `/rename`
-- Graceful disconnect with `/exit`
-- Timestamped server and chat messages
-- Optional ANSI color for server messages on supported terminals
-- Basic server-side error handling
+## 🌟 Key Features
 
-## Topics Covered
+1. **Thread Pool (`ExecutorService`)**
+   - Eliminates thread explosion by replacing the naive thread-per-client model with a managed, bounded thread pool (`Executors.newFixedThreadPool(50)`).
+   - Improves server scalability and resource efficiency under concurrent load.
+   - Includes graceful shutdown hooks (`Runtime.getRuntime().addShutdownHook`) to cleanly terminate active worker threads and close sockets.
 
-- Java socket programming
-- Client-server architecture
-- Multithreading
-- Input and output streams
-- Thread-safe collections
-- Command handling
-- Basic error handling
-- Object-oriented programming in Java
+2. **Thread-Safe Client Management (`ConcurrentHashMap`)**
+   - Replaced coarse-grained `synchronized` collections with `ConcurrentHashMap<String, ClientHandler>`.
+   - **Atomic Registration:** Utilizes `putIfAbsent` loops to guarantee collision-free username allocation without locking the entire server.
+   - **Atomic Renaming:** Changes usernames atomically with `putIfAbsent` and conditional removal.
+   - **Instant Direct Messaging:** $O(1)$ client lookup for private messaging (`/msg`).
 
-## Project Structure
+3. **Structured Diagnostic Logging (`ServerLogger`)**
+   - Standardized console and audit logs tagged with clear contextual markers:
+     - `[CONNECT]` User connection and remote IP address.
+     - `[DISCONNECT]` User disconnect and reason.
+     - `[MSG]` Public and direct message audit trail (`sender -> receiver: content`).
+     - `[COMMAND]` Slash command invocation (`/online`, `/rename`, `/help`, etc.).
+     - `[DB]` Database transactions, user upserts, and history retrieval.
+     - `[ERROR]` Contextual error and exception traces.
 
-```text
-src/
-  Main.java          Entry point with basic project instructions
-  ChatServer.java    Starts the server and handles connected clients
-  ChatClient.java    Connects to the server and handles user input
-```
+4. **Object-Oriented Message Model (`Message.java`)**
+   - Replaced fragile string splitting with a domain entity `Message` (`MessageType`, `sender`, `receiver`, `content`, `timestamp`).
+   - Clean wire-protocol serialization and parsing with delimiter escaping.
+   - Enhanced client UI with ANSI color highlighting for history replay, direct messages, and system alerts.
 
-## Requirements
+5. **Database Persistence & History Replay (SQLite JDBC & DAO)**
+   - Persistent storage using embedded SQLite (`chat.db`).
+   - Tables for `users` (registration and `last_seen` presence) and `messages` (chat log).
+   - **Asynchronous Persistence:** Non-blocking message insertion via a dedicated single-thread DB executor.
+   - **Chat History on Login:** Automatically loads and displays the last 30 messages to newly connected clients.
 
-- Java JDK 8 or newer
-- A terminal or command prompt
+---
 
-Check Java installation:
-
-```powershell
-java -version
-javac -version
-```
-
-## How to Run
-
-Open a terminal in the project folder:
-
-```powershell
-cd C:\Socket-Based-Chat-Application
-```
-
-Compile the project:
-
-```powershell
-javac src\*.java
-```
-
-Start the server in one terminal:
-
-```powershell
-java -cp src ChatServer
-```
-
-Start a client in another terminal:
-
-```powershell
-java -cp src ChatClient
-```
-
-To test multiple users, open more terminals and run:
-
-```powershell
-java -cp src ChatClient
-```
-
-## Commands
-
-Use these commands inside the chat client:
+## 📁 Project Structure
 
 ```text
-/help
-/online
-/msg <username> <message>
-/rename <newName>
-/exit
+c:\Socket-Based-Chat-Application\
+├── lib\
+│   ├── sqlite-jdbc-3.45.1.0.jar   # SQLite JDBC Driver
+│   ├── slf4j-api-2.0.12.jar       # SLF4J Logging API
+│   └── slf4j-simple-2.0.12.jar    # SLF4J Simple Implementation
+├── src\
+│   ├── Message.java               # OOP Message domain entity & wire protocol
+│   ├── ServerLogger.java          # Structured diagnostic logger
+│   ├── DatabaseManager.java       # SQLite JDBC persistence & history DAO
+│   ├── ChatServer.java            # Server bootstrap, ExecutorService & ConcurrentHashMap
+│   ├── ChatClient.java            # Client terminal with ANSI formatting & history display
+│   └── Main.java                  # Project info & launcher instructions
+├── chat.db                        # SQLite Database file (generated automatically)
+└── README.md
 ```
 
-Examples:
+---
 
-```text
-/online
-/msg Alice Hello Alice
-/rename Bob
-/exit
+## 🗄️ Database Schema
+
+```sql
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT UNIQUE NOT NULL,
+    first_seen TEXT NOT NULL,
+    last_seen TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    type TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    receiver TEXT NOT NULL,
+    content TEXT NOT NULL,
+    timestamp TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_id ON messages(id DESC);
 ```
 
-## How It Works
+---
 
-1. `ChatServer` starts on port `12345`.
-2. Each `ChatClient` connects to the server using a socket.
-3. The server creates a `ClientHandler` thread for each connected client.
-4. Public messages are broadcast to all clients.
-5. Commands such as `/online`, `/msg`, `/rename`, and `/exit` are handled by the client handler.
+## 🚀 How to Compile & Run
 
-## Notes
+### 1. Compile the Project
+Open a terminal in the project directory:
 
-- Keep the server running while clients are connected.
-- If two users choose the same username, the server automatically adds a suffix like `Alex_1`.
-- This project uses plain text communication over sockets.
-- No external libraries or frameworks are required.
+```powershell
+javac -cp "src;lib/*" src/*.java
+```
+
+### 2. Start the Chat Server
+In one terminal:
+
+```powershell
+java -cp "src;lib/*" ChatServer
+```
+
+### 3. Start a Chat Client
+In another terminal (run multiple times for multiple users):
+
+```powershell
+java -cp "src;lib/*" ChatClient
+```
+
+
+---
+
+## 💬 Client Commands
+
+Inside the chat client, you can use:
+- `hello everyone` — Send a public message to all users
+- `/msg <username> <message>` — Send a private message to a specific user
+- `/online` — List all online users
+- `/rename <newName>` — Change your display name
+- `/help` — Display available commands
+- `/exit` — Disconnect from the server
+
